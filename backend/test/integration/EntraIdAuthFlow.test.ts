@@ -279,6 +279,128 @@ describe('Entra ID Auth Flow Integration Tests', () => {
     });
   });
 
+  describe('Generic OpenID Connect issuer', () => {
+    const ISSUER = 'https://auth.example.com/application/o/pabawi/';
+    const MICROSOFT_ISSUER = `https://login.microsoftonline.com/${TEST_TENANT_ID}/v2.0`;
+    const discoveryDocument = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+      issuer: ISSUER,
+      authorization_endpoint: 'https://auth.example.com/application/o/authorize/',
+      token_endpoint: 'https://auth.example.com/application/o/token/',
+      jwks_uri: `${ISSUER}jwks/`,
+      end_session_endpoint: `${ISSUER}end-session/`,
+      ...overrides,
+    });
+    const json = (body: unknown): Response => new Response(JSON.stringify(body), { status: 200 });
+
+    beforeEach(() => {
+      testEntraIdConfig.issuerUrl = ISSUER;
+      testEntraIdConfig.displayName = 'Authentik';
+    });
+
+    afterEach(() => {
+      delete testEntraIdConfig.issuerUrl;
+      delete testEntraIdConfig.displayName;
+    });
+
+    /** Serve the discovery document, token endpoint and JWKS of a generic provider. */
+    async function startGenericLogin(
+      document: Record<string, unknown> = discoveryDocument(),
+      overrides: Record<string, unknown> = {},
+    ): Promise<string> {
+      let idToken = '';
+      fetchSpy.mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === `${ISSUER}.well-known/openid-configuration`) return json(document);
+        if (url === document.token_endpoint) return json({ id_token: idToken, access_token: 'provider-token' });
+        if (url === document.jwks_uri) return json({ keys: [TEST_JWK] });
+        return new Response('Not found', { status: 404 });
+      });
+      const login = await browser.get('/api/auth/entra-id/login').expect(302);
+      expect(login.headers.location.startsWith(String(document.authorization_endpoint))).toBe(true);
+      const state = new URL(login.headers.location).searchParams.get('state')!;
+      const row = await databaseService.getAdapter().queryOne<{ nonce: string }>('SELECT nonce FROM oauth_state_store WHERE state = ?', [state]);
+      idToken = createValidIdToken({ iss: ISSUER, ...overrides }, row!.nonce);
+      return state;
+    }
+
+    async function signIn(document?: Record<string, unknown>): Promise<{ token: string; userId: string }> {
+      const state = await startGenericLogin(document);
+      const response = await callback(state).expect(302);
+      const code = new URL(response.headers.location).searchParams.get('code');
+      const exchange = await browser.post('/api/auth/entra-id/token').send({ code }).expect(200);
+      return { token: exchange.body.token as string, userId: exchange.body.user.id as string };
+    }
+
+    it('answers 503 DISCOVERY_UNAVAILABLE at login while the provider cannot be reached, then recovers', async () => {
+      fetchSpy.mockImplementation(async () => { throw new TypeError('fetch failed'); });
+      const failed = await browser.get('/api/auth/entra-id/login').expect(503);
+      expect(failed.body.error.code).toBe('DISCOVERY_UNAVAILABLE');
+
+      await startGenericLogin();
+    });
+
+    it('signs in through the discovered endpoints, bound to the configured issuer', async () => {
+      const providers = await browser.get('/api/auth/providers').expect(200);
+      expect(providers.body.entraId).toEqual({ enabled: true, name: 'Authentik', generic: true });
+
+      const { userId } = await signIn();
+
+      const identities = await databaseService.getAdapter().query<{ issuer: string }>('SELECT issuer FROM federated_identities');
+      expect(identities).toEqual([{ issuer: ISSUER }]);
+      const label = async (): Promise<unknown> => (await entraIdService.userService.getAdministrationMetadata([
+        (await entraIdService.userService.getUserById(userId))!,
+      ])).get(userId)?.sources.find(source => source.provider === 'entra-id')?.name;
+      expect(await label()).toBe('OpenID Connect');
+      await databaseService.getAdapter().execute('UPDATE federated_identities SET issuer = ?', [MICROSOFT_ISSUER]);
+      expect(await label()).toBe('Microsoft Entra ID');
+    });
+
+    it('refuses a token issued by the Microsoft issuer', async () => {
+      const state = await startGenericLogin(discoveryDocument(), { iss: MICROSOFT_ISSUER });
+      expect((await callback(state).expect(401)).body.error.code).toBe('INVALID_ID_TOKEN');
+    });
+
+    it('does not match a subject enrolled under another issuer', async () => {
+      await signIn();
+      await databaseService.getAdapter().execute('UPDATE federated_identities SET issuer = ?', [MICROSOFT_ISSUER]);
+      expect((await callback(await startGenericLogin()).expect(403)).body.error.code).toBe('IDENTITY_COLLISION');
+    });
+
+    it('enrolls identities under the configured issuer', async () => {
+      const db = databaseService.getAdapter();
+      for (const id of ['actor', 'target']) {
+        await db.execute(`INSERT INTO users (id, username, email, first_name, last_name, is_active, is_admin, created_at, updated_at)
+          VALUES (?, ?, ?, '', '', 1, 0, 'now', 'now')`, [id, id, `${id}@example.test`]);
+      }
+      await db.execute("INSERT INTO user_roles VALUES ('actor', 'role-admin-001', 'now')");
+      const token = await entraIdService.authService.generateToken({ id: 'actor', username: 'actor' }, { provider: 'local', identityId: null });
+
+      await browser.post('/api/auth/entra-id/enroll').set('Authorization', `Bearer ${token}`)
+        .send({ userId: 'target', subject: 'enrolled-subject' }).expect(201);
+
+      expect((await entraIdService.userService.findByFederatedIdentity('entra-id', 'enrolled-subject', ISSUER))?.id).toBe('target');
+      expect(await entraIdService.userService.findByFederatedIdentity('entra-id', 'enrolled-subject', MICROSOFT_ISSUER)).toBeNull();
+    });
+
+    it('logs out through the end_session_endpoint when the provider has one', async () => {
+      const { token } = await signIn();
+      await databaseService.getAdapter().execute("UPDATE federated_identities SET id_token = 'stored-id-token'");
+
+      const response = await browser.post('/api/auth/logout').set('Authorization', `Bearer ${token}`).send({}).expect(200);
+
+      expect(response.body.entraIdLogoutUrl.startsWith(`${ISSUER}end-session/?`)).toBe(true);
+    });
+
+    it('logs out locally with a 200 and no URL when the provider has no end_session_endpoint', async () => {
+      const { token } = await signIn(discoveryDocument({ end_session_endpoint: undefined }));
+      await databaseService.getAdapter().execute("UPDATE federated_identities SET id_token = 'stored-id-token'");
+
+      const response = await browser.post('/api/auth/logout').set('Authorization', `Bearer ${token}`).send({}).expect(200);
+
+      expect(response.body).toEqual({ message: 'Logout successful' });
+    });
+  });
+
   describe('Full happy path: auth URL → callback → token exchange', () => {
     it('should complete the full OAuth flow', async () => {
       // Step 1: Get the authorization URL via /login endpoint

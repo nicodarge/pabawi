@@ -31,6 +31,13 @@ describe('EntraIdLoginButton', () => {
     expect(rects?.length).toBe(4);
   });
 
+  it('omits the Microsoft logo when showLogo is false', () => {
+    render(EntraIdLoginButton, { props: { providerName: 'Authentik', showLogo: false } });
+
+    expect(document.querySelector('svg')).toBeNull();
+    expect(screen.getByText('Sign in with Authentik')).toBeTruthy();
+  });
+
   it('renders default "Sign in with Microsoft" text', () => {
     render(EntraIdLoginButton);
 

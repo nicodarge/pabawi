@@ -2,7 +2,7 @@ import { get } from './api';
 
 export interface ProvidersResponse {
   local: boolean;
-  entraId?: { enabled: boolean; name: string };
+  entraId?: { enabled: boolean; name: string; generic?: boolean };
   ldap?: { enabled: boolean; name: string; loginHelpUrl: string };
 }
 

@@ -168,7 +168,7 @@
 
         <!-- Show SSO button and local form below the error -->
         {#if authProviders.entraId?.enabled}
-          <EntraIdLoginButton providerName={authProviders.entraId?.name ?? 'Microsoft Entra ID'} />
+          <EntraIdLoginButton providerName={authProviders.entraId?.name ?? 'Microsoft Entra ID'} showLogo={!authProviders.entraId?.generic} />
           <div class="relative">
             <div class="absolute inset-0 flex items-center">
               <div class="w-full border-t border-gray-300 dark:border-gray-600"></div>
@@ -185,7 +185,7 @@
       <div class="mt-8 space-y-6">
         <!-- Entra ID SSO button (when enabled) -->
         {#if authProviders.entraId?.enabled}
-          <EntraIdLoginButton providerName={authProviders.entraId?.name ?? 'Microsoft Entra ID'} />
+          <EntraIdLoginButton providerName={authProviders.entraId?.name ?? 'Microsoft Entra ID'} showLogo={!authProviders.entraId?.generic} />
 
           <!-- Divider -->
           <div class="relative">

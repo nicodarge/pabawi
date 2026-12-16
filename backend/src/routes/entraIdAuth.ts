@@ -31,6 +31,7 @@ function httpStatusForEntraIdError(code: string): number {
     case ENTRA_ID_ERROR_CODES.MISSING_CLAIMS:
       return 401;
     case ENTRA_ID_ERROR_CODES.JWKS_UNAVAILABLE:
+    case ENTRA_ID_ERROR_CODES.DISCOVERY_UNAVAILABLE:
       return 503;
     case ENTRA_ID_ERROR_CODES.PROVISIONING_FAILED:
       return 500;
@@ -304,7 +305,7 @@ export function createEntraIdAuthRouter(
         res.status(400).json({ error: { code: "INVALID_ENROLLMENT", message: "An active account is required" } });
         return;
       }
-      const issuer = `https://login.microsoftonline.com/${config.tenantId}/v2.0`;
+      const issuer = service.getIssuer();
       try {
         await service.userService.linkFederatedIdentity(user.id, "entra-id", input.data.subject, issuer, null);
       } catch {

@@ -125,21 +125,23 @@ audit-logged under `lifecycle-service` like any other principal's.
 
 ### Azure Entra ID SSO
 
-Optional federated authentication via OpenID Connect. When enabled, the login page shows "Sign in with Microsoft" alongside local login. See [integrations/entra-id.md](./integrations/entra-id.md) for Azure portal setup.
+Optional federated authentication via OpenID Connect. When enabled, the login page shows "Sign in with Microsoft" alongside local login. See [integrations/entra-id.md](./integrations/entra-id.md) for Azure portal setup. Setting `ENTRA_ID_ISSUER_URL` switches the same login to any other OpenID Connect provider (Authentik, Keycloak, ...); see [Other OpenID Connect providers](./integrations/entra-id.md#other-openid-connect-providers).
 
 | Variable | Default | Description | Secret value |
 |---|---|---|---|
 | `ENTRA_ID_ENABLED` | `false` | Set to `"true"` to enable Entra ID SSO. All other `ENTRA_ID_*` vars are ignored unless this is `"true"`. | no |
-| `ENTRA_ID_TENANT_ID` | **required** | Azure tenant (directory) ID | no |
+| `ENTRA_ID_TENANT_ID` | **required** unless `ENTRA_ID_ISSUER_URL` is set | Azure tenant (directory) ID | no |
+| `ENTRA_ID_ISSUER_URL` | _(none: Microsoft Entra ID)_ | `https` issuer of another OpenID Connect provider, without query, fragment or credentials. Endpoints are read from `<issuer>/.well-known/openid-configuration`, whose `issuer` must equal this value exactly (a trailing slash counts). Tokens and accounts are bound to this issuer. | no |
+| `ENTRA_ID_DISPLAY_NAME` | `Microsoft Entra ID` (`OpenID Connect` when `ENTRA_ID_ISSUER_URL` is set) | Provider name on the login button | no |
 | `ENTRA_ID_CLIENT_ID` | **required** | Application (client) ID from the app registration | no |
 | `ENTRA_ID_CLIENT_SECRET` | **required** | Client secret value | yes |
 | `ENTRA_ID_REDIRECT_URI` | **required** | OAuth callback URL (must match Azure app registration). Format: `https://your-host/api/auth/entra-id/callback` | no |
 | `ENTRA_ID_SCOPES` | `openid,profile,email` | Comma-separated OAuth scopes. Empty entries are discarded. | no |
 | `ENTRA_ID_GROUP_MAPPING` | _(none)_ | JSON object mapping Azure group IDs to Pabawi role names. Example: `{"uuid-1":"administrator","uuid-2":"operator"}` | no |
-| `ENTRA_ID_POST_LOGOUT_REDIRECT_URI` | _(app base URL)_ | Where Microsoft redirects after SSO logout | no |
-| `ENTRA_ID_JWKS_CACHE_TTL_MS` | `86400000` | How long to cache JWKS signing keys (ms). Default: 24 hours. | no |
+| `ENTRA_ID_POST_LOGOUT_REDIRECT_URI` | _(app base URL)_ | Where the provider redirects after SSO logout | no |
+| `ENTRA_ID_JWKS_CACHE_TTL_MS` | `86400000` | How long to cache JWKS signing keys and, with `ENTRA_ID_ISSUER_URL`, the discovery document (ms). Default: 24 hours. | no |
 
-When `ENTRA_ID_ENABLED=true`, all four required variables must be set or the server refuses to start with a validation error listing the missing ones.
+When `ENTRA_ID_ENABLED=true`, `ENTRA_ID_CLIENT_ID`, `ENTRA_ID_CLIENT_SECRET` and `ENTRA_ID_REDIRECT_URI` must be set, plus `ENTRA_ID_TENANT_ID` unless `ENTRA_ID_ISSUER_URL` is set, or the server refuses to start with a validation error listing the missing ones. An `ENTRA_ID_ISSUER_URL` that is not an `https` URL also stops the server at startup. The discovery document is fetched at the first login, not at startup: an unreachable provider does not stop the server, and the next login tries again.
 
 ## LDAP directory service
 

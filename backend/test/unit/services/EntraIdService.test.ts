@@ -3,7 +3,9 @@
  * and provider info.
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { generateKeyPairSync } from 'crypto';
+import jwt from 'jsonwebtoken';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EntraIdService, EntraIdError, ENTRA_ID_ERROR_CODES } from '../../../src/services/EntraIdService';
 import type { IdTokenClaims } from '../../../src/services/EntraIdService';
 import type { DatabaseAdapter } from '../../../src/database/DatabaseAdapter';
@@ -403,4 +405,408 @@ describe('EntraIdService', () => {
     });
   });
 
+});
+
+// --- Generic OpenID Connect provider (ENTRA_ID_ISSUER_URL) ---
+
+const ISSUER = 'https://auth.example.com/application/o/pabawi/';
+const DISCOVERY_URL = `${ISSUER}.well-known/openid-configuration`;
+
+function discoveryDocument(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    issuer: ISSUER,
+    authorization_endpoint: 'https://auth.example.com/application/o/authorize/',
+    token_endpoint: 'https://auth.example.com/application/o/token/',
+    jwks_uri: `${ISSUER}jwks/`,
+    end_session_endpoint: `${ISSUER}end-session/`,
+    ...overrides,
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+function createRsaKey(kid: string): { jwk: Record<string, unknown>; privatePem: string } {
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = publicKey.export({ format: 'jwk' });
+  return {
+    jwk: { kty: 'RSA', use: 'sig', kid, n: jwk.n, e: jwk.e },
+    privatePem: privateKey.export({ type: 'pkcs8', format: 'pem' }) as string,
+  };
+}
+
+interface ServiceInternals {
+  verifyIdToken(idToken: string, keys: unknown[], nonce: string): IdTokenClaims;
+  getVerificationKeys(idToken: string): Promise<{ kid: string }[]>;
+  exchangeCodeForTokens(code: string, codeVerifier: string): Promise<{ id_token: string }>;
+  discoveryCache: { fetchedAt: number } | null;
+  jwksCache: { fetchedAt: number } | null;
+}
+
+describe('EntraIdService with an OpenID Connect issuer', () => {
+  let db: DatabaseAdapter;
+  let logger: LoggerService;
+  let fetchSpy: ReturnType<typeof vi.spyOn>;
+
+  function createService(overrides: Partial<EntraIdConfig> = {}): EntraIdService {
+    return new EntraIdService(
+      db,
+      { ...createMockConfig(), tenantId: undefined, issuerUrl: ISSUER, ...overrides },
+      {} as AuthenticationService,
+      {} as UserService,
+      {} as RoleService,
+      {} as AuditLoggingService,
+      logger,
+    );
+  }
+
+  beforeEach(() => {
+    db = createMockDb();
+    logger = createMockLogger();
+    fetchSpy = vi.spyOn(globalThis, 'fetch');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  describe('without an issuer', () => {
+    it('keeps the Entra ID endpoints and never calls discovery', async () => {
+      fetchSpy.mockImplementation(async () => {
+        throw new Error('unexpected fetch');
+      });
+      const service = new EntraIdService(
+        db, createMockConfig(), {} as AuthenticationService, {} as UserService,
+        {} as RoleService, {} as AuditLoggingService, logger,
+      );
+
+      const { url } = await service.generateAuthorizationUrl('a'.repeat(64));
+      expect(url.startsWith('https://login.microsoftonline.com/test-tenant-id-000/oauth2/v2.0/authorize?')).toBe(true);
+      expect(service.getIssuer()).toBe('https://login.microsoftonline.com/test-tenant-id-000/v2.0');
+      expect(service.getProviderInfo()).toEqual({ enabled: true, name: 'Microsoft Entra ID' });
+      await expect(service.buildLogoutUrl('id-token')).resolves.toBe(
+        'https://login.microsoftonline.com/test-tenant-id-000/oauth2/v2.0/logout'
+        + '?post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fauth%2Fentra-id%2Fcallback&id_token_hint=id-token',
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('redirects', () => {
+    it('are refused on the token and key requests in Entra ID mode', async () => {
+      fetchSpy.mockImplementation(async (input: RequestInfo | URL) => (
+        String(input).endsWith('/token')
+          ? jsonResponse({ id_token: 'id', access_token: 'access' })
+          : jsonResponse({ keys: [] })
+      ));
+      const service = new EntraIdService(
+        db, createMockConfig(), {} as AuthenticationService, {} as UserService,
+        {} as RoleService, {} as AuditLoggingService, logger,
+      ) as unknown as ServiceInternals;
+
+      await service.exchangeCodeForTokens('code', 'verifier');
+      await service.getVerificationKeys('not-a-jwt');
+
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(fetchSpy.mock.calls[0][1]).toMatchObject({ method: 'POST', redirect: 'error' });
+      expect(fetchSpy.mock.calls[1][1]).toMatchObject({ redirect: 'error' });
+    });
+
+    it('are refused on the token and key requests with an issuer', async () => {
+      fetchSpy.mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === DISCOVERY_URL) return jsonResponse(discoveryDocument());
+        if (url === `${ISSUER}jwks/`) return jsonResponse({ keys: [] });
+        return jsonResponse({ id_token: 'id', access_token: 'access' });
+      });
+      const service = createService() as unknown as ServiceInternals;
+
+      await service.exchangeCodeForTokens('code', 'verifier');
+      await service.getVerificationKeys('not-a-jwt');
+
+      const calls = fetchSpy.mock.calls.filter(([url]: [RequestInfo | URL]) => String(url) !== DISCOVERY_URL);
+      expect(calls).toHaveLength(2);
+      for (const [, init] of calls) expect(init).toMatchObject({ redirect: 'error' });
+    });
+  });
+
+  describe('discovery', () => {
+    it('takes the authorization endpoint from the discovery document and caches it', async () => {
+      fetchSpy.mockImplementation(async () => jsonResponse(discoveryDocument()));
+      const service = createService();
+
+      const first = await service.generateAuthorizationUrl('a'.repeat(64));
+      const second = await service.generateAuthorizationUrl('b'.repeat(64));
+
+      expect(first.url.startsWith('https://auth.example.com/application/o/authorize/?')).toBe(true);
+      expect(second.url.startsWith('https://auth.example.com/application/o/authorize/?')).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy.mock.calls[0][0]).toBe(DISCOVERY_URL);
+      expect(fetchSpy.mock.calls[0][1]).toMatchObject({ redirect: 'error' });
+    });
+
+    it('exchanges the authorization code at the discovered token endpoint', async () => {
+      fetchSpy.mockImplementation(async (input: RequestInfo | URL) => (
+        String(input) === DISCOVERY_URL ? jsonResponse(discoveryDocument()) : jsonResponse({ id_token: 'id', access_token: 'access' })
+      ));
+      const service = createService() as unknown as ServiceInternals;
+
+      await expect(service.exchangeCodeForTokens('code', 'verifier')).resolves.toMatchObject({ id_token: 'id' });
+      expect(fetchSpy.mock.calls[1][0]).toBe('https://auth.example.com/application/o/token/');
+      expect(fetchSpy.mock.calls[1][1]).toMatchObject({ method: 'POST' });
+    });
+
+    it('joins the well-known path without doubling the slash, whichever way the issuer ends', async () => {
+      const issuer = 'https://keycloak.example.com/realms/main';
+      fetchSpy.mockImplementation(async () => jsonResponse(discoveryDocument({ issuer })));
+      await createService({ issuerUrl: issuer }).generateAuthorizationUrl('a'.repeat(64));
+
+      expect(fetchSpy.mock.calls[0][0]).toBe('https://keycloak.example.com/realms/main/.well-known/openid-configuration');
+      expect(DISCOVERY_URL).not.toContain('//.well-known');
+    });
+
+    it('binds identities and ID tokens to the configured issuer, trailing slash included', () => {
+      expect(createService().getIssuer()).toBe(ISSUER);
+    });
+
+    it.each([
+      ['an issuer that differs only by the trailing slash', { issuer: ISSUER.slice(0, -1) }],
+      ['another issuer', { issuer: 'https://evil.example.com/application/o/pabawi/' }],
+      ['a missing issuer', { issuer: undefined }],
+      ['an http authorization endpoint', { authorization_endpoint: 'http://auth.example.com/authorize/' }],
+      ['an http token endpoint', { token_endpoint: 'http://auth.example.com/token/' }],
+      ['an http jwks_uri', { jwks_uri: 'http://auth.example.com/jwks/' }],
+      ['a missing authorization endpoint', { authorization_endpoint: undefined }],
+      ['a missing token endpoint', { token_endpoint: undefined }],
+      ['a missing jwks_uri', { jwks_uri: undefined }],
+      ['a jwks_uri that is not a URL', { jwks_uri: 'jwks' }],
+    ])('refuses %s', async (_label, overrides) => {
+      fetchSpy.mockImplementation(async () => jsonResponse(discoveryDocument(overrides)));
+      const service = createService();
+
+      await expect(service.generateAuthorizationUrl('a'.repeat(64))).rejects.toMatchObject({
+        name: 'EntraIdError',
+        code: ENTRA_ID_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+      });
+      expect(db.execute).not.toHaveBeenCalled();
+    });
+
+    it('refuses an http issuer without fetching anything', async () => {
+      const service = createService({ issuerUrl: 'http://auth.example.com/application/o/pabawi/' });
+
+      await expect(service.generateAuthorizationUrl('a'.repeat(64))).rejects.toMatchObject({
+        code: ENTRA_ID_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['an error status', async () => new Response('nope', { status: 500 })],
+      ['a network failure', async () => { throw new TypeError('fetch failed'); }],
+      ['a body that is not JSON', async () => new Response('<html>', { status: 200 })],
+    ])('reports %s as DISCOVERY_UNAVAILABLE', async (_label, respond) => {
+      fetchSpy.mockImplementation(respond);
+
+      await expect(createService().generateAuthorizationUrl('a'.repeat(64))).rejects.toMatchObject({
+        code: ENTRA_ID_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+      });
+    });
+
+    it('serves the cached document when a later fetch fails', async () => {
+      fetchSpy.mockImplementationOnce(async () => jsonResponse(discoveryDocument()));
+      const service = createService();
+      await service.generateAuthorizationUrl('a'.repeat(64));
+
+      for (const failure of [
+        async () => { throw new TypeError('fetch failed'); },
+        async () => new Response('nope', { status: 503 }),
+      ]) {
+        (service as unknown as ServiceInternals).discoveryCache!.fetchedAt = 0;
+        fetchSpy.mockImplementation(failure);
+        const { url } = await service.generateAuthorizationUrl('a'.repeat(64));
+        expect(url.startsWith('https://auth.example.com/application/o/authorize/?')).toBe(true);
+      }
+    });
+
+    it('refuses a refreshed document that fails validation instead of serving the cache', async () => {
+      fetchSpy.mockImplementationOnce(async () => jsonResponse(discoveryDocument()));
+      const service = createService();
+      await service.generateAuthorizationUrl('a'.repeat(64));
+
+      (service as unknown as ServiceInternals).discoveryCache!.fetchedAt = 0;
+      fetchSpy.mockImplementation(async () => jsonResponse(discoveryDocument({ token_endpoint: 'http://auth.example.com/token/' })));
+      await expect(service.generateAuthorizationUrl('a'.repeat(64))).rejects.toMatchObject({
+        code: ENTRA_ID_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+      });
+
+      // The refused document also dropped the cache: a later outage no longer hides it.
+      fetchSpy.mockImplementation(async () => { throw new TypeError('fetch failed'); });
+      await expect(service.generateAuthorizationUrl('a'.repeat(64))).rejects.toMatchObject({
+        code: ENTRA_ID_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+      });
+    });
+
+    it('retries at the next login after a failure', async () => {
+      fetchSpy.mockImplementationOnce(async () => {
+        throw new TypeError('fetch failed');
+      });
+      fetchSpy.mockImplementation(async () => jsonResponse(discoveryDocument()));
+      const service = createService();
+
+      await expect(service.generateAuthorizationUrl('a'.repeat(64))).rejects.toMatchObject({
+        code: ENTRA_ID_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+      });
+      const { url } = await service.generateAuthorizationUrl('a'.repeat(64));
+
+      expect(url.startsWith('https://auth.example.com/application/o/authorize/?')).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('provider info', () => {
+    it('uses the configured display name and marks the provider as generic', () => {
+      expect(createService({ displayName: 'Authentik' }).getProviderInfo())
+        .toEqual({ enabled: true, name: 'Authentik', generic: true });
+    });
+
+    it('falls back to a neutral name', () => {
+      expect(createService().getProviderInfo()).toEqual({ enabled: true, name: 'OpenID Connect', generic: true });
+    });
+
+    it('lets a display name rename the Entra ID provider too', () => {
+      const service = new EntraIdService(
+        db, { ...createMockConfig(), displayName: 'Contoso SSO' }, {} as AuthenticationService,
+        {} as UserService, {} as RoleService, {} as AuditLoggingService, logger,
+      );
+      expect(service.getProviderInfo()).toEqual({ enabled: true, name: 'Contoso SSO' });
+    });
+  });
+
+  describe('logout', () => {
+    it('uses the end_session_endpoint of the discovery document', async () => {
+      fetchSpy.mockImplementation(async () => jsonResponse(discoveryDocument()));
+      const url = await createService().buildLogoutUrl('id-token');
+
+      expect(url?.startsWith(`${ISSUER}end-session/?`)).toBe(true);
+      const params = new URL(url ?? '').searchParams;
+      expect(params.get('id_token_hint')).toBe('id-token');
+      expect(params.get('post_logout_redirect_uri')).toBe('http://localhost:3000/api/auth/entra-id/callback');
+    });
+
+    it('returns null when the provider has no end_session_endpoint', async () => {
+      fetchSpy.mockImplementation(async () => jsonResponse(discoveryDocument({ end_session_endpoint: undefined })));
+      await expect(createService().buildLogoutUrl('id-token')).resolves.toBeNull();
+    });
+
+    it('ignores an end_session_endpoint that is not https', async () => {
+      fetchSpy.mockImplementation(async () => jsonResponse(discoveryDocument({ end_session_endpoint: 'http://auth.example.com/end/' })));
+      await expect(createService().buildLogoutUrl('id-token')).resolves.toBeNull();
+    });
+
+    it('returns null instead of throwing when discovery fails', async () => {
+      fetchSpy.mockImplementation(async () => new Response('nope', { status: 500 }));
+      await expect(createService().buildLogoutUrl('id-token')).resolves.toBeNull();
+    });
+  });
+
+  describe('ID token verification', () => {
+    const rsa = createRsaKey('rsa-1');
+    const claims = { sub: 'user-1', email: 'user@example.com', preferred_username: 'user', nonce: 'nonce-1', aud: 'test-client-id-111' };
+
+    function sign(overrides: Record<string, unknown> = {}, kid = 'rsa-1', pem = rsa.privatePem): string {
+      return jwt.sign({ ...claims, iss: ISSUER, ...overrides }, pem, { algorithm: 'RS256', keyid: kid, expiresIn: 300 });
+    }
+
+    function thrownCode(fn: () => unknown): unknown {
+      try {
+        fn();
+      } catch (err: unknown) {
+        return err instanceof EntraIdError ? err.code : err;
+      }
+      return undefined;
+    }
+
+    function internals(service: EntraIdService): ServiceInternals {
+      return service as unknown as ServiceInternals;
+    }
+
+    it('accepts a token issued by the configured issuer', () => {
+      const result = internals(createService()).verifyIdToken(sign(), [rsa.jwk], 'nonce-1');
+      expect(result).toMatchObject({ sub: 'user-1', iss: ISSUER });
+    });
+
+    it.each([
+      ['the issuer without its trailing slash', ISSUER.slice(0, -1)],
+      ['a Microsoft issuer', 'https://login.microsoftonline.com/test-tenant-id-000/v2.0'],
+    ])('refuses a token whose issuer is %s', (_label, iss) => {
+      expect(thrownCode(() => internals(createService()).verifyIdToken(sign({ iss }), [rsa.jwk], 'nonce-1')))
+        .toBe(ENTRA_ID_ERROR_CODES.INVALID_ID_TOKEN);
+    });
+
+    it('verifies with the RSA key when the provider also publishes an EC key', () => {
+      const ec = { kty: 'EC', use: 'sig', kid: 'ec-1', crv: 'P-256', x: 'x', y: 'y' };
+      const service = internals(createService());
+
+      expect(service.verifyIdToken(sign(), [ec, rsa.jwk], 'nonce-1').sub).toBe('user-1');
+      expect(thrownCode(() => service.verifyIdToken(sign({}, 'ec-1'), [ec, rsa.jwk], 'nonce-1')))
+        .toBe(ENTRA_ID_ERROR_CODES.INVALID_ID_TOKEN);
+    });
+
+    it('ignores an encryption key that shares the kid', () => {
+      const encryption = { ...rsa.jwk, use: 'enc' };
+      expect(thrownCode(() => internals(createService()).verifyIdToken(sign(), [encryption], 'nonce-1')))
+        .toBe(ENTRA_ID_ERROR_CODES.INVALID_ID_TOKEN);
+    });
+
+    it('treats a key set response without a keys array as a failed fetch', async () => {
+      fetchSpy.mockImplementation(async (input: RequestInfo | URL) => (
+        String(input) === DISCOVERY_URL ? jsonResponse(discoveryDocument()) : jsonResponse({ keys: 'nope' })
+      ));
+      await expect(internals(createService()).getVerificationKeys(sign())).rejects.toMatchObject({
+        code: ENTRA_ID_ERROR_CODES.JWKS_UNAVAILABLE,
+      });
+    });
+
+    it('keeps the cached keys when a later response has no keys array', async () => {
+      let keySetFetches = 0;
+      fetchSpy.mockImplementation(async (input: RequestInfo | URL) => {
+        if (String(input) === DISCOVERY_URL) return jsonResponse(discoveryDocument());
+        keySetFetches++;
+        return jsonResponse(keySetFetches === 1 ? { keys: [rsa.jwk] } : {});
+      });
+      const service = internals(createService());
+      await service.getVerificationKeys(sign());
+
+      service.jwksCache!.fetchedAt = 0;
+      const keys = await service.getVerificationKeys(sign());
+
+      expect(keySetFetches).toBe(2);
+      expect(keys.map((key) => key.kid)).toEqual(['rsa-1']);
+    });
+
+    it('fetches the key set again once when the token names a key the cache lacks', async () => {
+      const rotated = createRsaKey('rsa-2');
+      let keySetFetches = 0;
+      fetchSpy.mockImplementation(async (input: RequestInfo | URL) => {
+        if (String(input) === DISCOVERY_URL) return jsonResponse(discoveryDocument());
+        keySetFetches++;
+        return jsonResponse({ keys: keySetFetches === 1 ? [rsa.jwk] : [rsa.jwk, rotated.jwk] });
+      });
+      const service = internals(createService());
+
+      const initial = await service.getVerificationKeys(sign());
+      expect(initial.map((key) => key.kid)).toEqual(['rsa-1']);
+      expect(keySetFetches).toBe(1);
+
+      const afterRotation = await service.getVerificationKeys(sign({}, 'rsa-2', rotated.privatePem));
+      expect(afterRotation.map((key) => key.kid)).toEqual(['rsa-1', 'rsa-2']);
+      expect(keySetFetches).toBe(2);
+
+      await service.getVerificationKeys(sign({}, 'unknown', rotated.privatePem));
+      expect(keySetFetches).toBe(3);
+      await service.getVerificationKeys(sign());
+      expect(keySetFetches).toBe(3);
+    });
+  });
 });

@@ -1,5 +1,27 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `ENTRA_ID_ISSUER_URL` lets the existing SSO login work with any OpenID Connect
+  provider, for example Authentik or Keycloak (#57). The endpoints come from
+  `<issuer>/.well-known/openid-configuration`, which must be `https` and report
+  the configured issuer exactly. `ENTRA_ID_TENANT_ID` is then not required, and
+  `ENTRA_ID_DISPLAY_NAME` names the login button, also for Entra ID. With neither
+  variable set the Entra ID login is unchanged apart from the fixes below. See "Other OpenID Connect providers" in
+  `docs/integrations/entra-id.md`.
+- A discovery failure answers the login with the new error code
+  `DISCOVERY_UNAVAILABLE` (503).
+
+### Fixed
+
+- A token signed by a key the cached JWKS does not hold now triggers one
+  refresh of the key set instead of failing until the cache expires, and JWKS
+  entries that are not RSA signature keys are ignored when looking up the
+  signing key. The token request and the key request no longer follow
+  redirects, so a redirect cannot carry the client secret elsewhere.
+
 ## [1.6.2] - 2026-11-04
 
 ### Added

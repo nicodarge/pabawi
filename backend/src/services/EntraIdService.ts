@@ -3,7 +3,7 @@ import { createHash, createPublicKey, randomBytes } from 'crypto';
 import jwt from 'jsonwebtoken';
 
 import type { DatabaseAdapter } from '../database/DatabaseAdapter';
-import type { EntraIdConfig } from '../config/schema';
+import { isHttpsUrl, isIssuerUrl, type EntraIdConfig } from '../config/schema';
 import type { AuthenticationService } from './AuthenticationService';
 import { FederatedAccountError, type UserService, type User } from './UserService';
 import type { UserDTO } from './UserService';
@@ -23,6 +23,7 @@ export const ENTRA_ID_ERROR_CODES = {
   INVALID_AUTH_CODE: 'INVALID_AUTH_CODE',
   IDENTITY_COLLISION: 'IDENTITY_COLLISION',
   GROUPS_UNAVAILABLE: 'GROUPS_UNAVAILABLE',
+  DISCOVERY_UNAVAILABLE: 'DISCOVERY_UNAVAILABLE',
 } as const;
 
 export type EntraIdErrorCode = typeof ENTRA_ID_ERROR_CODES[keyof typeof ENTRA_ID_ERROR_CODES];
@@ -87,8 +88,23 @@ interface JwksCache {
   fetchedAt: number;
 }
 
+// --- Provider endpoints (fixed for Entra ID, discovered for other OIDC providers) ---
+interface OidcEndpoints {
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+  jwksUri: string;
+  endSessionEndpoint?: string;
+}
+
+interface DiscoveryCache {
+  endpoints: OidcEndpoints;
+  fetchedAt: number;
+}
+
 /**
  * EntraIdService handles Azure Entra ID (OpenID Connect) authentication.
+ * When ENTRA_ID_ISSUER_URL is set it works with any OpenID Connect provider:
+ * the endpoints then come from the provider's discovery document.
  *
  * This service manages:
  * - Authorization URL generation with PKCE and state/nonce
@@ -106,6 +122,7 @@ export class EntraIdService {
   readonly auditLogger: AuditLoggingService;
   private readonly logger: LoggerService;
   private jwksCache: JwksCache | null = null;
+  private discoveryCache: DiscoveryCache | null = null;
 
   constructor(
     db: DatabaseAdapter,
@@ -133,6 +150,7 @@ export class EntraIdService {
    * the full authorization endpoint URL with all required query parameters.
    */
   async generateAuthorizationUrl(browserBinding: string): Promise<{ url: string; state: string }> {
+    const { authorizationEndpoint } = await this.getEndpoints();
     const state = randomBytes(32).toString('hex');
     const nonce = randomBytes(32).toString('hex');
     const codeVerifier = this.generateCodeVerifier(64);
@@ -159,13 +177,14 @@ export class EntraIdService {
       code_challenge_method: 'S256',
     });
 
-    const baseUrl = `https://login.microsoftonline.com/${this.config.tenantId}/oauth2/v2.0/authorize`;
-    const url = `${baseUrl}?${params.toString()}`;
+    const url = `${authorizationEndpoint}${authorizationEndpoint.includes('?') ? '&' : '?'}${params.toString()}`;
 
     this.logger.info('Generated authorization URL', {
       component: 'EntraIdService',
       operation: 'generateAuthorizationUrl',
-      metadata: { tenantId: this.config.tenantId },
+      metadata: this.config.issuerUrl
+        ? { issuerUrl: this.config.issuerUrl }
+        : { tenantId: this.config.tenantId },
     });
 
     return { url, state };
@@ -199,8 +218,18 @@ export class EntraIdService {
   /**
    * Return provider info for the discovery endpoint.
    */
-  getProviderInfo(): { enabled: true; name: string } {
-    return { enabled: true, name: 'Microsoft Entra ID' };
+  getProviderInfo(): { enabled: true; name: string; generic?: true } {
+    if (this.config.issuerUrl) {
+      return { enabled: true, name: this.config.displayName ?? 'OpenID Connect', generic: true };
+    }
+    return { enabled: true, name: this.config.displayName ?? 'Microsoft Entra ID' };
+  }
+
+  /**
+   * The issuer that ID tokens and federated identities are bound to.
+   */
+  getIssuer(): string {
+    return this.config.issuerUrl ?? `https://login.microsoftonline.com/${this.requireTenantId()}/v2.0`;
   }
 
   /**
@@ -258,8 +287,8 @@ export class EntraIdService {
       stateEntry.code_verifier,
     );
 
-    // 6. Fetch JWKS keys (cached)
-    const jwksKeys = await this.getJwksKeys();
+    // 6. Fetch JWKS keys (cached, refreshed once when the token's key is unknown)
+    const jwksKeys = await this.getVerificationKeys(tokenResponse.id_token);
 
     // 7. Verify ID token
     const claims = this.verifyIdToken(
@@ -585,7 +614,7 @@ export class EntraIdService {
     codeVerifier: string,
   ): Promise<{ id_token: string; access_token: string }> {
     const logMeta = { component: 'EntraIdService', operation: 'exchangeCodeForTokens' };
-    const tokenUrl = `https://login.microsoftonline.com/${this.config.tenantId}/oauth2/v2.0/token`;
+    const { tokenEndpoint: tokenUrl } = await this.getEndpoints();
 
     const body = new URLSearchParams({
       grant_type: 'authorization_code',
@@ -602,6 +631,7 @@ export class EntraIdService {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: body.toString(),
+        redirect: 'error',
         signal: AbortSignal.timeout(10000),
       });
     } catch (err: unknown) {
@@ -642,20 +672,21 @@ export class EntraIdService {
   /**
    * Fetch JWKS keys from the Entra ID discovery endpoint.
    * Caches keys with configurable TTL. Falls back to cache on failure.
+   * forceRefresh skips a still-valid cache (used when a token names an unknown key).
    */
-  private async getJwksKeys(): Promise<JwksKey[]> {
+  private async getJwksKeys(forceRefresh = false): Promise<JwksKey[]> {
     const logMeta = { component: 'EntraIdService', operation: 'getJwksKeys' };
     const ttl = this.config.jwksCacheTtlMs;
 
     // Return cached keys if still valid
-    if (this.jwksCache && (Date.now() - this.jwksCache.fetchedAt) < ttl) {
+    if (!forceRefresh && this.jwksCache && (Date.now() - this.jwksCache.fetchedAt) < ttl) {
       return this.jwksCache.keys;
     }
 
-    const jwksUrl = `https://login.microsoftonline.com/${this.config.tenantId}/discovery/v2.0/keys`;
-
     try {
+      const { jwksUri: jwksUrl } = await this.getEndpoints();
       const response = await fetch(jwksUrl, {
+        redirect: 'error',
         signal: AbortSignal.timeout(5000),
       });
 
@@ -663,9 +694,13 @@ export class EntraIdService {
         throw new Error(`JWKS endpoint returned ${String(response.status)}`);
       }
 
-      const data = await response.json() as { keys: JwksKey[] };
-      this.jwksCache = { keys: data.keys, fetchedAt: Date.now() };
-      return data.keys;
+      const data = await response.json() as { keys?: unknown };
+      if (!Array.isArray(data.keys)) {
+        throw new Error('JWKS response has no keys array');
+      }
+      const keys = data.keys as JwksKey[];
+      this.jwksCache = { keys, fetchedAt: Date.now() };
+      return keys;
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unknown error';
       this.logger.warn('JWKS fetch failed, attempting cache fallback', {
@@ -687,6 +722,27 @@ export class EntraIdService {
   }
 
   /**
+   * Return the cached JWKS keys, fetching them again once when the token names a
+   * key the cache does not hold (the provider may have rotated its keys).
+   */
+  private async getVerificationKeys(idToken: string): Promise<JwksKey[]> {
+    const keys = await this.getJwksKeys();
+    const decoded = jwt.decode(idToken, { complete: true });
+    if (!decoded || typeof decoded === 'string') return keys;
+    const kid = decoded.header.kid;
+    if (!kid || this.findSigningKey(keys, kid)) return keys;
+    return this.getJwksKeys(true);
+  }
+
+  /**
+   * Find the RSA signature key for a kid, ignoring the other key types and
+   * encryption keys that providers such as Keycloak publish in the same set.
+   */
+  private findSigningKey(keys: JwksKey[], kid: string | undefined): JwksKey | undefined {
+    return keys.find((k) => k.kid === kid && k.kty === 'RSA' && (k.use === undefined || k.use === 'sig'));
+  }
+
+  /**
    * Verify the ID token: signature (RS256 via JWKS), nonce, aud, iss, exp.
    */
   private verifyIdToken(
@@ -704,7 +760,7 @@ export class EntraIdService {
     }
 
     const kid = decoded.header.kid;
-    const key = jwksKeys.find((k) => k.kid === kid);
+    const key = this.findSigningKey(jwksKeys, kid);
     if (!key) {
       throw new EntraIdError(
         ENTRA_ID_ERROR_CODES.INVALID_ID_TOKEN,
@@ -716,7 +772,7 @@ export class EntraIdService {
     const pem = this.jwkToPem(key);
 
     // Verify signature, exp (with 5min clockTolerance), aud, iss
-    const expectedIssuer = `https://login.microsoftonline.com/${this.config.tenantId}/v2.0`;
+    const expectedIssuer = this.getIssuer();
 
     let payload: jwt.JwtPayload;
     try {
@@ -807,7 +863,7 @@ export class EntraIdService {
     await this.db.withTransaction(async () => {
       const identity = await this.db.queryOne<{ userId: string }>(
         `SELECT user_id AS "userId" FROM federated_identities WHERE id = ? AND provider = 'entra-id' AND issuer = ?`,
-        [identityId, `https://login.microsoftonline.com/${this.config.tenantId}/v2.0`],
+        [identityId, this.getIssuer()],
       );
       if (!identity) throw new EntraIdError(ENTRA_ID_ERROR_CODES.PROVISIONING_FAILED, 'Authenticating identity is missing');
       const { userId } = identity;
@@ -835,18 +891,27 @@ export class EntraIdService {
   }
 
   /**
-   * Build the Entra ID end-session URL for single sign-out.
+   * Build the end-session URL for single sign-out.
    *
    * Constructs the logout URL with:
    * - post_logout_redirect_uri: from config (or fallback to base URL)
    * - id_token_hint: the user's stored ID token
    *
+   * Other OpenID Connect providers use the end_session_endpoint of their
+   * discovery document; without one, or when discovery fails, no URL is
+   * returned and only the local logout happens.
+   *
    * @param idToken - The ID token stored from the user's SSO session
-   * @returns Full Entra ID logout URL
+   * @returns Full logout URL, or null when the provider has no end-session endpoint
    */
-  buildLogoutUrl(idToken: string): string {
-    const baseLogoutUrl =
-      `https://login.microsoftonline.com/${this.config.tenantId}/oauth2/v2.0/logout`;
+  async buildLogoutUrl(idToken: string): Promise<string | null> {
+    let baseLogoutUrl: string | undefined;
+    try {
+      baseLogoutUrl = (await this.getEndpoints()).endSessionEndpoint;
+    } catch {
+      return null;
+    }
+    if (!baseLogoutUrl) return null;
 
     const postLogoutRedirectUri = this.config.postLogoutRedirectUri ?? this.config.redirectUri;
 
@@ -855,7 +920,125 @@ export class EntraIdService {
       id_token_hint: idToken,
     });
 
-    return `${baseLogoutUrl}?${params.toString()}`;
+    return `${baseLogoutUrl}${baseLogoutUrl.includes('?') ? '&' : '?'}${params.toString()}`;
+  }
+
+  private requireTenantId(): string {
+    if (!this.config.tenantId) {
+      throw new Error('ENTRA_ID_TENANT_ID is required when ENTRA_ID_ISSUER_URL is not set');
+    }
+    return this.config.tenantId;
+  }
+
+  /**
+   * Resolve the provider endpoints. Entra ID endpoints are fixed by the tenant;
+   * with ENTRA_ID_ISSUER_URL they come from the discovery document, which is
+   * cached for jwksCacheTtlMs. When a refresh cannot be fetched (network, timeout,
+   * HTTP status) the cached copy is used; a document that fails validation is
+   * refused and drops the cache. With no usable copy it throws
+   * DISCOVERY_UNAVAILABLE and the next call tries again.
+   */
+  private async getEndpoints(): Promise<OidcEndpoints> {
+    const issuerUrl = this.config.issuerUrl;
+    if (!issuerUrl) {
+      const base = `https://login.microsoftonline.com/${this.requireTenantId()}`;
+      return {
+        authorizationEndpoint: `${base}/oauth2/v2.0/authorize`,
+        tokenEndpoint: `${base}/oauth2/v2.0/token`,
+        jwksUri: `${base}/discovery/v2.0/keys`,
+        endSessionEndpoint: `${base}/oauth2/v2.0/logout`,
+      };
+    }
+
+    const logMeta = { component: 'EntraIdService', operation: 'getEndpoints' };
+    if (this.discoveryCache && (Date.now() - this.discoveryCache.fetchedAt) < this.config.jwksCacheTtlMs) {
+      return this.discoveryCache.endpoints;
+    }
+
+    let body: string;
+    try {
+      body = await this.fetchDiscoveryDocument(issuerUrl);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unknown error';
+      this.logger.warn('OpenID Connect discovery failed', {
+        ...logMeta,
+        metadata: { issuerUrl, error: message },
+      });
+      if (this.discoveryCache) {
+        this.logger.warn('Using stale discovery cache', logMeta);
+        return this.discoveryCache.endpoints;
+      }
+      throw new EntraIdError(
+        ENTRA_ID_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+        'OpenID Connect discovery failed',
+      );
+    }
+
+    try {
+      const endpoints = this.parseDiscoveryDocument(issuerUrl, body);
+      this.discoveryCache = { endpoints, fetchedAt: Date.now() };
+      return endpoints;
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unknown error';
+      this.logger.warn('OpenID Connect discovery document refused', {
+        ...logMeta,
+        metadata: { issuerUrl, error: message },
+      });
+      this.discoveryCache = null;
+      throw new EntraIdError(
+        ENTRA_ID_ERROR_CODES.DISCOVERY_UNAVAILABLE,
+        'OpenID Connect discovery failed',
+      );
+    }
+  }
+
+  /**
+   * Fetch `<issuer>/.well-known/openid-configuration` and return its body.
+   * Redirects are refused. Throws on a network failure, a timeout or a non-2xx status.
+   */
+  private async fetchDiscoveryDocument(issuerUrl: string): Promise<string> {
+    if (!isIssuerUrl(issuerUrl)) {
+      throw new Error('Issuer URL must be https without query, fragment or credentials');
+    }
+
+    const response = await fetch(`${issuerUrl.replace(/\/+$/, '')}/.well-known/openid-configuration`, {
+      headers: { Accept: 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) {
+      throw new Error(`Discovery endpoint returned ${String(response.status)}`);
+    }
+
+    return response.text();
+  }
+
+  /**
+   * Validate a discovery document. Its `issuer` must equal the configured issuer
+   * exactly; the authorization, token and JWKS endpoints must be present and https.
+   */
+  private parseDiscoveryDocument(issuerUrl: string, body: string): OidcEndpoints {
+    const document: unknown = JSON.parse(body);
+    if (typeof document !== 'object' || document === null) {
+      throw new Error('Discovery document is not a JSON object');
+    }
+    const fields = document as Record<string, unknown>;
+
+    if (fields.issuer !== issuerUrl) {
+      throw new Error('Discovery document issuer does not match the configured issuer');
+    }
+    const { authorization_endpoint: authorizationEndpoint, token_endpoint: tokenEndpoint, jwks_uri: jwksUri } = fields;
+    if (!isHttpsUrl(authorizationEndpoint) || !isHttpsUrl(tokenEndpoint) || !isHttpsUrl(jwksUri)) {
+      throw new Error('Discovery document lacks an https authorization_endpoint, token_endpoint or jwks_uri');
+    }
+
+    const endSessionEndpoint = fields.end_session_endpoint;
+    return {
+      authorizationEndpoint,
+      tokenEndpoint,
+      jwksUri,
+      endSessionEndpoint: isHttpsUrl(endSessionEndpoint) ? endSessionEndpoint : undefined,
+    };
   }
 
   /**

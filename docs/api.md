@@ -905,7 +905,7 @@ State and final codes are single-use. Enrollment requires both `rbac:admin` and
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/auth/entra-id/login` | Redirects (302) to Microsoft login |
+| `GET` | `/api/auth/entra-id/login` | Redirects (302) to the provider's login (Microsoft, or the `ENTRA_ID_ISSUER_URL` provider) |
 | `GET` | `/api/auth/entra-id/callback` | OAuth callback: exchanges code, redirects to frontend |
 | `POST` | `/api/auth/entra-id/token` | Exchange single-use auth code for JWT pair |
 
@@ -919,7 +919,8 @@ State and final codes are single-use. Enrollment requires both `rbac:admin` and
 }
 ```
 
-Optional provider entries appear only when configured. LDAP remains advertised during directory outages;
+Optional provider entries appear only when configured. `entraId.name` is `ENTRA_ID_DISPLAY_NAME` when set, and
+`entraId.generic` is `true` whenever `ENTRA_ID_ISSUER_URL` is set. LDAP remains advertised during directory outages;
 discovery contains no directory ID, endpoints, search settings or credentials.
 
 **`POST /api/auth/entra-id/token` request:**

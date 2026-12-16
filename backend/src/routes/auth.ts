@@ -479,12 +479,14 @@ export function createAuthRouter(
             );
 
             if (fedIdentity?.idToken) {
-              const entraIdLogoutUrl = entraIdService.buildLogoutUrl(fedIdentity.idToken);
-              res.status(200).json({
-                message: "Logout successful",
-                entraIdLogoutUrl,
-              });
-              return;
+              const entraIdLogoutUrl = await entraIdService.buildLogoutUrl(fedIdentity.idToken);
+              if (entraIdLogoutUrl) {
+                res.status(200).json({
+                  message: "Logout successful",
+                  entraIdLogoutUrl,
+                });
+                return;
+              }
             }
           } catch (lookupErr) {
             // Best-effort: federated identity lookup must not fail the logout

@@ -378,12 +378,33 @@ export const CheckmkConfigSchema = z.object({
 
 export type CheckmkConfig = z.infer<typeof CheckmkConfigSchema>;
 
+export function isHttpsUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/** An https issuer identifier: no query, fragment or credentials (RFC 8414). */
+export function isIssuerUrl(value: string): boolean {
+  if (!isHttpsUrl(value) || value.includes("?") || value.includes("#")) return false;
+  const url = new URL(value);
+  return url.username === "" && url.password === "";
+}
+
 /**
- * Azure Entra ID (OpenID Connect) authentication provider configuration schema
+ * Azure Entra ID (OpenID Connect) authentication provider configuration schema.
+ * Setting issuerUrl switches to endpoint discovery for any OpenID Connect provider.
  */
 export const EntraIdConfigSchema = z.object({
   enabled: z.boolean().default(false),
-  tenantId: z.string().min(1),
+  tenantId: z.string().min(1).optional(),
+  issuerUrl: z.string().url().refine(isIssuerUrl, {
+    message: "must be an https URL without query, fragment or credentials",
+  }).optional(),
+  displayName: z.string().min(1).optional(),
   clientId: z.string().min(1),
   clientSecret: z.string().min(1),
   redirectUri: z.string().url(),
@@ -391,6 +412,9 @@ export const EntraIdConfigSchema = z.object({
   groupMapping: z.record(z.string(), z.string()).nullable().default(null),
   postLogoutRedirectUri: z.string().url().optional(),
   jwksCacheTtlMs: z.number().int().positive().default(86400000), // 24 hours
+}).refine((config) => config.tenantId !== undefined || config.issuerUrl !== undefined, {
+  message: "tenantId is required unless issuerUrl is set",
+  path: ["tenantId"],
 });
 
 export type EntraIdConfig = z.infer<typeof EntraIdConfigSchema>;

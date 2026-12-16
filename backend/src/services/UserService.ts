@@ -746,7 +746,10 @@ export class UserService {
           directoryId: row.issuer, ...(row.loginName === null ? {} : { loginName: row.loginName }),
         });
       } else if (row.provider === 'entra-id') {
-        metadata.sources.push({ provider: 'entra-id', name: 'Microsoft Entra ID' });
+        metadata.sources.push({
+          provider: 'entra-id',
+          name: row.issuer.startsWith('https://login.microsoftonline.com/') ? 'Microsoft Entra ID' : 'OpenID Connect',
+        });
       }
     }
     return result;

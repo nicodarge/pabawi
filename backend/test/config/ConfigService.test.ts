@@ -929,4 +929,57 @@ describe("ConfigService", () => {
       expect(configService.getConfig().mcpEnabled).toBe(true);
     });
   });
+
+  // ─── Unit Tests: Entra ID / OpenID Connect issuer ────────────────────────
+  describe("Entra ID issuer configuration", () => {
+    beforeEach(() => {
+      for (const key of Object.keys(process.env)) {
+        if (key.startsWith("ENTRA_ID_")) delete process.env[key];
+      }
+      process.env.ENTRA_ID_ENABLED = "true";
+      process.env.ENTRA_ID_CLIENT_ID = "client-id";
+      process.env.ENTRA_ID_CLIENT_SECRET = "client-secret"; // pragma: allowlist secret
+      process.env.ENTRA_ID_REDIRECT_URI = "https://pabawi.example.com/api/auth/entra-id/callback";
+    });
+
+    it("still requires ENTRA_ID_TENANT_ID when no issuer is set", () => {
+      expect(() => new ConfigService()).toThrow(/ENTRA_ID_TENANT_ID or ENTRA_ID_ISSUER_URL/);
+    });
+
+    it("keeps the tenant-based configuration unchanged when no issuer is set", () => {
+      process.env.ENTRA_ID_TENANT_ID = "tenant-1";
+      const config = new ConfigService().getEntraIdConfig();
+      expect(config?.tenantId).toBe("tenant-1");
+      expect(config?.issuerUrl).toBeUndefined();
+      expect(config?.displayName).toBeUndefined();
+    });
+
+    it("accepts an https issuer without a tenant id and reads the display name", () => {
+      process.env.ENTRA_ID_ISSUER_URL = "https://auth.example.com/application/o/pabawi/";
+      process.env.ENTRA_ID_DISPLAY_NAME = "Authentik";
+      const config = new ConfigService().getEntraIdConfig();
+      expect(config?.issuerUrl).toBe("https://auth.example.com/application/o/pabawi/");
+      expect(config?.displayName).toBe("Authentik");
+      expect(config?.tenantId).toBeUndefined();
+    });
+
+    it("refuses an issuer that is not https", () => {
+      process.env.ENTRA_ID_ISSUER_URL = "http://auth.example.com/application/o/pabawi/";
+      expect(() => new ConfigService()).toThrow(/issuerUrl/);
+    });
+
+    it.each([
+      "https://auth.example.com/application/o/pabawi/?tenant=1",
+      "https://auth.example.com/application/o/pabawi/#frag",
+      "https://user:pass@auth.example.com/application/o/pabawi/", // pragma: allowlist secret
+    ])("refuses an issuer with a query, fragment or credentials: %s", (issuer) => {
+      process.env.ENTRA_ID_ISSUER_URL = issuer;
+      expect(() => new ConfigService()).toThrow(/issuerUrl/);
+    });
+
+    it("refuses an issuer that is not a URL", () => {
+      process.env.ENTRA_ID_ISSUER_URL = "auth.example.com";
+      expect(() => new ConfigService()).toThrow(/issuerUrl/);
+    });
+  });
 });

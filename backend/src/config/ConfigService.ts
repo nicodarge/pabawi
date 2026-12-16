@@ -707,6 +707,7 @@ export class ConfigService {
    * Parse Entra ID (Azure AD) authentication configuration from environment variables.
    * Skips all parsing when ENTRA_ID_ENABLED is not "true".
    * Throws with all missing variable names when enabled but required vars are absent.
+   * ENTRA_ID_TENANT_ID is required only while ENTRA_ID_ISSUER_URL is unset.
    */
   private parseEntraIdConfig(): EntraIdConfig | null {
     if (process.env.ENTRA_ID_ENABLED !== "true") {
@@ -716,11 +717,12 @@ export class ConfigService {
     // Collect all missing required variables
     const missing: string[] = [];
     const tenantId = process.env.ENTRA_ID_TENANT_ID;
+    const issuerUrl = process.env.ENTRA_ID_ISSUER_URL;
     const clientId = process.env.ENTRA_ID_CLIENT_ID;
     const clientSecret = process.env.ENTRA_ID_CLIENT_SECRET; // pragma: allowlist secret
     const redirectUri = process.env.ENTRA_ID_REDIRECT_URI;
 
-    if (!tenantId) missing.push("ENTRA_ID_TENANT_ID");
+    if (!tenantId && !issuerUrl) missing.push("ENTRA_ID_TENANT_ID or ENTRA_ID_ISSUER_URL");
     if (!clientId) missing.push("ENTRA_ID_CLIENT_ID");
     if (!clientSecret) missing.push("ENTRA_ID_CLIENT_SECRET"); // pragma: allowlist secret
     if (!redirectUri) missing.push("ENTRA_ID_REDIRECT_URI");
@@ -733,7 +735,7 @@ export class ConfigService {
 
     // After the guard above, these are guaranteed non-empty strings.
     // Narrow explicitly so TypeScript tracks the guarantee without assertions.
-    if (!tenantId || !clientId || !clientSecret || !redirectUri) {
+    if (!clientId || !clientSecret || !redirectUri) {
       // Unreachable — the missing[] guard above already throws.
       throw new Error("Unreachable: required Entra ID variables validated");
     }
@@ -780,11 +782,16 @@ export class ConfigService {
       ? parseInt(process.env.ENTRA_ID_JWKS_CACHE_TTL_MS, 10)
       : undefined;
 
-    // At this point tenantId, clientId, clientSecret, redirectUri are guaranteed non-empty
+    const emptyToUndefined = (value: string | undefined): string | undefined =>
+      value === "" ? undefined : value;
+
+    // At this point clientId, clientSecret, redirectUri are guaranteed non-empty
     // (we threw above if any were falsy)
     const config: EntraIdConfig = {
       enabled: true,
-      tenantId,
+      tenantId: emptyToUndefined(tenantId),
+      issuerUrl: emptyToUndefined(issuerUrl),
+      displayName: emptyToUndefined(process.env.ENTRA_ID_DISPLAY_NAME),
       clientId,
       clientSecret, // pragma: allowlist secret
       redirectUri,
